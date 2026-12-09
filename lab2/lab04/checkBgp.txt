@@ -1,0 +1,584 @@
+root@netauto:~/cgr# cat scripts/check_bgp.py 
+#!/usr/bin/env python3
+
+"""
+Lab 04 - BGP as Code
+Verification of requirements 2-11.
+
+Run from /root/cgr:
+
+    python3 scripts/check_bgp.py
+
+Prints PASS/FAIL per requirement and exits with 0 only if all pass.
+"""
+
+import ipaddress
+import subprocess
+import sys
+from pathlib import Path
+
+# ---------------------------------------------------------
+# Project imports
+# ---------------------------------------------------------
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from cgrlib import load_inventory  # noqa: E402
+from restconf import Restconf      # noqa: E402
+
+
+# ---------------------------------------------------------
+# Topology / intent
+# ---------------------------------------------------------
+
+BANK = ["R1", "R2", "R3"]
+PROVIDER = ["R4", "R5", "R6"]
+ROUTERS = BANK + PROVIDER
+
+BANK_AS = 65500
+PROVIDER_AS = 64600
+
+BANK_SUMMARY = "10.20.0.0/21"
+PROVIDER_SUMMARY = "172.16.0.0/20"
+
+EBGP_NETWORKS = [
+    ipaddress.ip_network("192.168.14.0/30"),
+    ipaddress.ip_network("192.168.34.0/30"),
+]
+
+EXPECTED_NEIGHBORS = {
+    "R1": {"10.2.2.2": BANK_AS, "10.3.3.3": BANK_AS,
+           "192.168.14.2": PROVIDER_AS},
+    "R2": {"10.1.1.1": BANK_AS, "10.3.3.3": BANK_AS},
+    "R3": {"10.1.1.1": BANK_AS, "10.2.2.2": BANK_AS,
+           "192.168.34.2": PROVIDER_AS},
+    "R4": {"10.5.5.5": PROVIDER_AS, "10.6.6.6": PROVIDER_AS,
+           "192.168.14.1": BANK_AS, "192.168.34.1": BANK_AS},
+    "R5": {"10.4.4.4": PROVIDER_AS, "10.6.6.6": PROVIDER_AS},
+    "R6": {"10.4.4.4": PROVIDER_AS, "10.5.5.5": PROVIDER_AS},
+}
+
+# Each router has exactly two OSPF adjacencies inside its own AS.
+EXPECTED_OSPF_NEIGHBORS = {r: 2 for r in ROUTERS}
+
+# eBGP sessions, seen from the receiving side: (router, peer)
+BANK_TO_PROVIDER_SESSIONS = [("R4", "192.168.14.1"), ("R4", "192.168.34.1")]
+PROVIDER_TO_BANK_SESSIONS = [("R1", "192.168.14.2"), ("R3", "192.168.34.2")]
+
+# Req 9
+R4_BANK_NEXT_HOP = "192.168.34.1"
+
+# Req 10: addresses that belong to R1 (loopback + links towards R2/R3).
+# The RESTCONF state may show the BGP next-hop (loopback) or the
+# recursively resolved one (link address) - both mean "via R1".
+R1_EBGP_NEXT_HOP = "192.168.14.2"
+R1_ADDRESSES = {"10.1.1.1", "10.1.102.1", "10.1.103.1"}
+R3_EBGP_NEXT_HOP = "192.168.34.2"
+
+# Req 11
+PING_SOURCE = "10.20.0.1"     # R2 network
+PING_TARGET = "172.16.4.1"    # R5 network
+
+
+# ---------------------------------------------------------
+# State
+# ---------------------------------------------------------
+
+inventory = load_inventory()
+states = {}
+results = []
+
+
+def get_state(router):
+    """Retrieve (and cache) the operational state through RESTCONF."""
+
+    if router not in states:
+        dev = inventory[router]
+        rc = Restconf(dev["host"], dev["user"], dev["password"])
+        response = rc.get("state", content="nonconfig")
+        states[router] = response["cgr-device:state"]
+
+    return states[router]
+
+
+def get_state_list(router, name):
+    value = get_state(router).get(name, [])
+    return value if isinstance(value, list) else []
+
+
+def get_routes(router):
+    return get_state_list(router, "route")
+
+
+def get_bgp_neighbors(router):
+    return get_state_list(router, "bgp-neighbor")
+
+
+def get_ospf_neighbors(router):
+    return get_state_list(router, "ospf-neighbor")
+
+
+# ---------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------
+
+def routes_for(router, prefix):
+    """All entries for a prefix (there may be more than one)."""
+    return [r for r in get_routes(router) if r.get("prefix") == prefix]
+
+
+def bgp_route_for(router, prefix):
+    """The BGP entry for a prefix, or None."""
+    for route in routes_for(router, prefix):
+        if "bgp" in get_protocol(route):
+            return route
+    return None
+
+
+def route_next_hop(route):
+    """Normalize next-hop into a list of address strings."""
+
+    if route is None:
+        return []
+
+    value = route.get("next-hop")
+
+    if value is None:
+        return []
+
+    if isinstance(value, dict):
+        value = value.get("address") or value.get("next-hop")
+
+    if isinstance(value, list):
+        hops = []
+        for v in value:
+            if isinstance(v, dict):
+                v = v.get("address") or v.get("next-hop")
+            if v is not None:
+                hops.append(str(v))
+        return hops
+
+    return [str(value)] if value is not None else []
+
+
+def get_protocol(route):
+    if route is None:
+        return ""
+    return str(route.get("protocol", "")).lower()
+
+
+def in_ebgp_network(address):
+    try:
+        ip = ipaddress.ip_address(str(address))
+    except ValueError:
+        return False
+    return any(ip in net for net in EBGP_NETWORKS)
+
+
+def bgp_neighbor(router, address):
+    for n in get_bgp_neighbors(router):
+        if n.get("address") == address:
+            return n
+    return None
+
+
+def to_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------
+# PASS / FAIL reporting
+# ---------------------------------------------------------
+
+def check(number, description, passed, details=""):
+
+    passed = bool(passed)
+    results.append(passed)
+
+    status = "PASS" if passed else "FAIL"
+    print(f"Requirement {number} - {description}: {status}")
+
+    if details:
+        for line in str(details).split("; "):
+            print(f"    {line}")
+
+
+# ---------------------------------------------------------
+# Requirements 2 and 3 - OSPF area 0
+# ---------------------------------------------------------
+
+def ospf_router_ok(router):
+    """Return (ok, detail) for one router's OSPF adjacencies."""
+
+    neighbors = get_ospf_neighbors(router)
+    expected = EXPECTED_OSPF_NEIGHBORS[router]
+    problems = []
+
+    if len(neighbors) != expected:
+        problems.append(f"{len(neighbors)} neighbours, expected {expected}")
+
+    for n in neighbors:
+
+        name = n.get("router-id") or n.get("neighbor-id") or n.get("address")
+
+        state = n.get("state")
+        if state is not None and "full" not in str(state).lower():
+            problems.append(f"{name} in state {state}")
+
+        # The lab's ospf-neighbor state does not report the area;
+        # only check it when it is present.
+        area = n.get("area", n.get("area-id"))
+        if area is not None and str(area).lower() not in (
+            "0", "0.0.0.0", "0x0", "backbone",
+        ):
+            problems.append(f"{name} in area {area}")
+
+    if problems:
+        return False, f"{router}: " + ", ".join(problems)
+
+    return True, f"{router}: {len(neighbors)} Full neighbours"
+
+
+def check_ospf():
+
+    for number, group, name in ((2, BANK, "Bank"), (3, PROVIDER, "Provider")):
+
+        ok = True
+        details = []
+
+        for router in group:
+            try:
+                router_ok, detail = ospf_router_ok(router)
+            except Exception as error:
+                router_ok, detail = False, f"{router}: {error}"
+            ok = ok and router_ok
+            details.append(detail)
+
+        check(number, f"{name} OSPF Area 0", ok, "; ".join(details))
+
+
+# ---------------------------------------------------------
+# Requirements 4 and 6 - BGP AS numbers and sessions
+# ---------------------------------------------------------
+
+def check_bgp():
+
+    as_ok = True
+    sessions_ok = True
+    as_details = []
+    session_details = []
+
+    for router, expected in EXPECTED_NEIGHBORS.items():
+
+        try:
+            actual = {n.get("address"): n for n in get_bgp_neighbors(router)}
+        except Exception as error:
+            as_ok = sessions_ok = False
+            as_details.append(f"{router}: {error}")
+            session_details.append(f"{router}: {error}")
+            continue
+
+        for address, remote_as in expected.items():
+
+            neighbor = actual.get(address)
+
+            if neighbor is None:
+                as_ok = sessions_ok = False
+                session_details.append(f"{router}: missing neighbour {address}")
+                as_details.append(f"{router}: missing neighbour {address}")
+                continue
+
+            established = neighbor.get("state") == "Established"
+            received_as = neighbor.get("remote-as")
+
+            # A remote-as only proves something if the session is up:
+            # with a wrong AS on either side it never reaches Established.
+            if str(received_as) != str(remote_as) or not established:
+                as_ok = False
+                as_details.append(
+                    f"{router}: {address} remote-AS {received_as} "
+                    f"(expected {remote_as}), state {neighbor.get('state')}"
+                )
+
+            if not established:
+                sessions_ok = False
+                session_details.append(
+                    f"{router}: {address} state is {neighbor.get('state')}"
+                )
+
+    check(
+        4, "BGP AS Numbers", as_ok,
+        "; ".join(as_details) or "Bank AS 65500; Provider AS 64600",
+    )
+
+    check(
+        6, "BGP Full Mesh and Established Sessions", sessions_ok,
+        "; ".join(session_details)
+        or "All expected iBGP and eBGP sessions are Established",
+    )
+
+
+# ---------------------------------------------------------
+# Requirement 5 - eBGP links excluded from OSPF
+# ---------------------------------------------------------
+
+def check_ospf_exclusion():
+
+    valid = True
+    details = []
+
+    for router in ROUTERS:
+
+        try:
+            # No eBGP /30 may be learned through OSPF anywhere.
+            for route in get_routes(router):
+                prefix = route.get("prefix")
+                try:
+                    net = ipaddress.ip_network(str(prefix), strict=False)
+                except ValueError:
+                    continue
+                if net in EBGP_NETWORKS and "ospf" in get_protocol(route):
+                    valid = False
+                    details.append(f"{router}: {prefix} learned through OSPF")
+
+            # No OSPF adjacency may be formed across an eBGP link.
+            for n in get_ospf_neighbors(router):
+                address = n.get("address") or n.get("neighbor-address")
+                if address and in_ebgp_network(address):
+                    valid = False
+                    details.append(
+                        f"{router}: OSPF adjacency over eBGP link ({address})"
+                    )
+
+        except Exception as error:
+            valid = False
+            details.append(f"{router}: {error}")
+
+    check(
+        5, "eBGP Links Excluded from OSPF", valid,
+        "; ".join(details)
+        or "No OSPF adjacency or OSPF route on the eBGP /30 links",
+    )
+
+
+# ---------------------------------------------------------
+# Requirements 7 and 8 - only the summaries cross the AS border
+# ---------------------------------------------------------
+
+def check_advertised(sessions, summary, receivers):
+    """
+    Each eBGP session must carry exactly one prefix (counted by
+    prefixes-received, so prefixes that lose the best-path selection
+    or lose to a connected route are counted too), and the summary
+    must be in the BGP table of every router of the receiving AS.
+    """
+
+    ok = True
+    details = []
+
+    for router, peer in sessions:
+        try:
+            neighbor = bgp_neighbor(router, peer)
+            count = to_int(neighbor.get("prefixes-received")) if neighbor else None
+        except Exception as error:
+            ok = False
+            details.append(f"{router}: {error}")
+            continue
+
+        if count != 1:
+            ok = False
+        details.append(f"{router}: prefixes received from {peer} = {count}")
+
+    for router in receivers:
+        try:
+            present = bgp_route_for(router, summary) is not None
+        except Exception as error:
+            ok = False
+            details.append(f"{router}: {error}")
+            continue
+
+        if not present:
+            ok = False
+        details.append(f"{router}: {summary} in BGP = {present}")
+
+    return ok, details
+
+
+def check_summaries():
+
+    ok, details = check_advertised(
+        BANK_TO_PROVIDER_SESSIONS, BANK_SUMMARY, PROVIDER,
+    )
+    check(7, "Bank Advertises Only 10.20.0.0/21", ok, "; ".join(details))
+
+    ok, details = check_advertised(
+        PROVIDER_TO_BANK_SESSIONS, PROVIDER_SUMMARY, BANK,
+    )
+    check(8, "Provider Advertises Only 172.16.0.0/20", ok, "; ".join(details))
+
+
+# ---------------------------------------------------------
+# Requirement 9 - R4 prefers R3 to reach the Bank
+# ---------------------------------------------------------
+
+def check_r4_preference():
+
+    try:
+        route = bgp_route_for("R4", BANK_SUMMARY)
+        next_hops = route_next_hop(route)
+        valid = next_hops == [R4_BANK_NEXT_HOP]
+        detail = f"Expected {R4_BANK_NEXT_HOP}; got {next_hops}"
+    except Exception as error:
+        valid, detail = False, f"R4: {error}"
+
+    check(9, "R4 Prefers R3 to Reach the Bank", valid, detail)
+
+
+# ---------------------------------------------------------
+# Requirement 10 - the Bank prefers R1 to reach the Provider
+# ---------------------------------------------------------
+
+def check_bank_preference():
+
+    valid = True
+    details = []
+
+    for router in BANK:
+
+        try:
+            route = bgp_route_for(router, PROVIDER_SUMMARY)
+            next_hops = route_next_hop(route)
+        except Exception as error:
+            valid = False
+            details.append(f"{router}: {error}")
+            continue
+
+        if router == "R1":
+            allowed = {R1_EBGP_NEXT_HOP}
+        else:
+            allowed = R1_ADDRESSES
+
+        router_valid = (
+            bool(next_hops)
+            and all(hop in allowed for hop in next_hops)
+            and R3_EBGP_NEXT_HOP not in next_hops
+        )
+
+        if not router_valid:
+            valid = False
+
+        details.append(f"{router}: next-hop {next_hops} (via R1: {router_valid})")
+
+    check(
+        10, "Bank Prefers R1 to Reach the Provider", valid, "; ".join(details),
+    )
+
+
+# ---------------------------------------------------------
+# Requirement 11 - connectivity between R2 and R5 networks
+# ---------------------------------------------------------
+
+def parse_ping_received(output):
+    for line in output.splitlines():
+        if "packets transmitted" in line:
+            for part in line.split(","):
+                if "received" in part:
+                    return to_int(part.strip().split()[0]) or 0
+    return 0
+
+
+def check_connectivity():
+
+    command = [
+        sys.executable,
+        str(PROJECT_ROOT / "collect.py"),
+        "R2",
+        "-c",
+        f"ping -I {PING_SOURCE} -c 3 -W 2 {PING_TARGET}",
+    ]
+
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            cwd=str(PROJECT_ROOT),
+        )
+        output = result.stdout + result.stderr
+        received = parse_ping_received(output)
+        success = received > 0
+        detail = (
+            f"ping {PING_SOURCE} -> {PING_TARGET}: "
+            f"{received}/3 replies received"
+        )
+        if not success:
+            detail += "; " + output.strip().replace("\n", "; ")
+
+    except Exception as error:
+        success, detail = False, str(error)
+
+    check(11, "Connectivity Between R2 and R5 Networks", success, detail)
+
+
+# ---------------------------------------------------------
+# Main
+# ---------------------------------------------------------
+
+CHECKS = [
+    (check_ospf, (2, 3)),
+    (check_bgp, (4, 6)),
+    (check_ospf_exclusion, (5,)),
+    (check_summaries, (7, 8)),
+    (check_r4_preference, (9,)),
+    (check_bank_preference, (10,)),
+    (check_connectivity, (11,)),
+]
+
+EXPECTED_CHECKS = sum(len(numbers) for _, numbers in CHECKS)
+
+
+def main():
+
+    print()
+    print("========================================")
+    print("       LAB 04 - BGP VERIFICATION")
+    print("========================================")
+    print()
+
+    for function, numbers in CHECKS:
+
+        before = len(results)
+
+        try:
+            function()
+        except Exception as error:
+            # Record a FAIL for every requirement this function had
+            # not reported yet, so the remaining checks still run.
+            reported = len(results) - before
+            for number in numbers[reported:]:
+                check(number, "Unexpected error", False, str(error))
+
+    total = len(results)
+    passed = sum(results)
+    success = total == EXPECTED_CHECKS and passed == total
+
+    print()
+    print("========================================")
+    print(f"FINAL RESULT: {'PASS' if success else 'FAIL'}")
+    print(f"{passed}/{EXPECTED_CHECKS} checks passed.")
+    print("========================================")
+    print()
+
+    return 0 if success else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+root@netauto:~/cgr# 
+

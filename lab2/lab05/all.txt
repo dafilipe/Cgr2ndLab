@@ -1,0 +1,1002 @@
+========== FABRIC.YML ==========
+anycast_gateway_mac: "00:00:5e:00:01:01"
+
+tenants:
+  RED:
+    l3vni: 5001
+    l3vlan: 4001
+    networks:
+      - {vlan: 10, vni: 10010, gateway: 192.168.10.1/24}
+      - {vlan: 20, vni: 10020, gateway: 192.168.20.1/24}
+     
+      # TODO: add the second RED network from Table 2
+  # TODO: add tenant BLUE from the lab statement
+  BLUE:
+    l3vni: 5002
+    l3vlan: 4002
+    networks:
+      - {vlan: 30, vni: 10030, gateway: 192.168.10.1/24}
+spines:
+  spine1: {asn: 65000, loopback: 10.0.0.1}
+  spine2: {asn: 65000, loopback: 10.0.0.2}
+
+leaves:
+  leaf1:
+    asn: 65101
+    loopback: 10.0.0.11
+    uplinks:
+      - {port: swp1, peer: spine1, peer_port: swp1, address: 10.1.1.1/31}
+      - {port: swp2, peer: spine2, peer_port: swp1, address: 10.2.1.1/31}
+    access:
+      - {port: swp3, vlan: 10}  # H1
+      - {port: swp4, vlan: 30}  # H1
+
+  leaf2:
+    asn: 65102
+    loopback: 10.0.0.12
+    uplinks:
+      - {port: swp1, peer: spine1, peer_port: swp2, address: 10.1.2.1/31}
+      - {port: swp2, peer: spine2, peer_port: swp2, address: 10.2.2.1/31}
+    access:
+      - {port: swp3, vlan: 20}  # H1
+
+  leaf3:
+    asn: 65103
+    loopback: 10.0.0.13
+    uplinks:
+      - {port: swp1, peer: spine1, peer_port: swp3, address: 10.1.3.1/31}
+      - {port: swp2, peer: spine2, peer_port: swp3, address: 10.2.3.1/31}
+    access:
+      - {port: swp3, vlan: 10}  # H1
+
+  leaf4:
+    asn: 65104
+    loopback: 10.0.0.14
+    uplinks:
+      - {port: swp1, peer: spine1, peer_port: swp4, address: 10.1.4.1/31}
+      - {port: swp2, peer: spine2, peer_port: swp4, address: 10.2.4.1/31}
+    access:
+      - {port: swp3, vlan: 20}  # H1
+      - {port: swp4, vlan: 30}  # H1
+
+========== TEMPLATES ==========
+
+========== FILE: templates/leaf_frr.conf.j2 ==========
+frr defaults datacenter
+hostname {{ name }}
+log syslog informational
+service integrated-vtysh-config
+!
+router bgp {{ node.asn }}
+ bgp router-id {{ node.loopback }}
+ neighbor SPINES peer-group
+ neighbor SPINES remote-as external
+{% for l in links %}
+ neighbor {{ l.peer_ip }} peer-group SPINES
+ neighbor {{ l.peer_ip }} description {{ l.peer }}
+{% endfor %}
+ !
+ address-family ipv4 unicast
+  network {{ node.loopback }}/32
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  neighbor SPINES activate
+  advertise-all-vni
+{% for n in networks %}
+  vni {{ n.vni }}
+   route-target both 65000:{{ n.vni }}
+  exit-vni
+{% endfor %}
+ exit-address-family
+exit
+!
+{# ---- Map each tenant VRF to its L3VNI #}
+{% for tenant_name, tenant in tenants.items() %}
+vrf {{ tenant_name }}
+ vni {{ tenant.l3vni }}
+exit-vrf
+!
+{% endfor %}
+{# ---- One BGP instance per tenant VRF: connected networks -> EVPN Type-5 #}
+{% for tenant_name, tenant in tenants.items() %}
+router bgp {{ node.asn }} vrf {{ tenant_name }}
+ bgp router-id {{ node.loopback }}
+ !
+ address-family ipv4 unicast
+  redistribute connected
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  advertise ipv4 unicast
+  route-target both 65000:{{ tenant.l3vni }}
+ exit-address-family
+exit
+!
+{% endfor %}
+end
+
+========== FILE: templates/leaf_frr.conf.j2.bak ==========
+
+frr defaults datacenter
+hostname {{ name }}
+log syslog informational
+service integrated-vtysh-config
+!
+
+router bgp {{ node.asn }}
+ bgp router-id {{ node.loopback }}
+ neighbor SPINES peer-group
+ neighbor SPINES remote-as external
+{% for l in links %}
+ neighbor {{ l.peer_ip }} peer-group SPINES
+ neighbor {{ l.peer_ip }} description {{ l.peer }}
+{% endfor %}
+ !
+ address-family ipv4 unicast
+  network {{ node.loopback }}/32
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  neighbor SPINES activate
+  advertise-all-vni
+{% for n in networks %}
+  vni {{ n.vni }}
+   route-target both 65000:{{ n.vni }}
+  exit-vni
+{% endfor %}
+ exit-address-family
+exit
+!
+
+{# ---- Map each tenant VRF to its L3VNI #}
+{% for tenant_name, tenant in tenants.items() %}
+vrf {{ tenant_name }}
+ vni {{ tenant.l3vni }}
+exit-vrf
+!
+{% endfor %}
+
+{# ---- Advertise tenant IPv4 routes as EVPN Type 5 #}
+{% for tenant_name, tenant in tenants.items() %}
+router bgp {{ node.asn }} vrf {{ tenant_name }}
+ address-family l2vpn evpn
+ advertise ipv4 unicast
+ route-target both 65000:{{ tenant.l3vni }}
+ exit-address-family
+!
+{% endfor %}
+
+end
+
+========== FILE: templates/leaf_interfaces.j2 ==========
+
+{# Data-plane part of /etc/network/interfaces of a leaf (deploy.py keeps the management part).
+   Variables: name, node, links, networks, tenants, fabric  (./generate.py --show leaf1) #}
+
+auto lo
+iface lo inet loopback
+    address {{ node.loopback }}/32
+
+{# ---- tenant VRFs #}
+{% for tenant_name, tenant in tenants.items() %}
+auto {{ tenant_name }}
+iface {{ tenant_name }}
+    vrf-table auto
+
+{% endfor %}
+{# ---- underlay: routed links to the spines #}
+{% for l in links %}
+auto {{ l.port }}
+iface {{ l.port }}
+    address {{ l.address }}
+    # to {{ l.peer }} {{ l.peer_port }}
+
+{% endfor %}
+
+{# ---- access ports (untagged, one VLAN each) #}
+{% for a in node.access %}
+auto {{ a.port }}
+iface {{ a.port }}
+    bridge-access {{ a.vlan }}
+
+{% endfor %}
+
+{# ---- L2 VXLAN interfaces #}
+{% for n in networks %}
+auto vni{{ n.vni }}
+iface vni{{ n.vni }}
+    vxlan-id {{ n.vni }}
+    vxlan-local-tunnelip {{ node.loopback }}
+    bridge-access {{ n.vlan }}
+    bridge-learning off
+    bridge-arp-nd-suppress on
+
+{% endfor %}
+
+{# ---- L3 VXLAN interfaces #}
+{% for tenant_name, tenant in tenants.items() %}
+auto vni{{ tenant.l3vni }}
+iface vni{{ tenant.l3vni }}
+    vxlan-id {{ tenant.l3vni }}
+    vxlan-local-tunnelip {{ node.loopback }}
+    bridge-access {{ tenant.l3vlan }}
+    bridge-learning off
+
+{% endfor %}
+
+{# ---- VLAN-aware bridge #}
+auto bridge
+iface bridge
+    bridge-vlan-aware yes
+    bridge-ports {{ node.access | map(attribute='port') | join(' ') }}{% for n in networks %} vni{{ n.vni }}{% endfor %}{% for tenant in tenants.values() %} vni{{ tenant.l3vni }}{% endfor %}{{ '\n' }}
+    bridge-vids {{ networks | map(attribute='vlan') | join(' ') }}{% for tenant in tenants.values() %} {{ tenant.l3vlan }}{% endfor %}{{ '\n' }}
+    bridge-stp off
+{# ---- TODO: remaining overlay configuration
+   * one VRF per tenant
+   * L3VNI interfaces
+   * SVIs and anycast gateways#}
+
+
+{# ---- Tenant SVIs (anycast gateways) #}
+{% for tenant_name, tenant in tenants.items() %}
+{% for n in tenant.networks %}
+{% if n.vlan in (node.access | map(attribute='vlan') | list) %}
+auto vlan{{ n.vlan }}
+iface vlan{{ n.vlan }}
+    vlan-id {{ n.vlan }}
+    vlan-raw-device bridge
+    address {{ n.gateway }}
+    hwaddress 00:00:5e:00:01:01
+    arp-accept on
+    vrf {{ tenant_name }}
+
+{% endif %}
+{% endfor %}
+{% endfor %}
+{# ---- L3VNI VLAN interfaces #}
+{% for tenant_name, tenant in tenants.items() %}
+auto vlan{{ tenant.l3vlan }}
+iface vlan{{ tenant.l3vlan }}
+    vlan-id {{ tenant.l3vlan }}
+    vlan-raw-device bridge
+    vrf {{ tenant_name }}
+
+{% endfor %}
+
+========== FILE: templates/spine_frr.conf.j2 ==========
+frr defaults datacenter
+hostname {{ name }}
+log syslog informational
+service integrated-vtysh-config
+!
+router bgp {{ node.asn }}
+ bgp router-id {{ node.loopback }}
+ neighbor LEAVES peer-group
+ neighbor LEAVES remote-as external
+{% for l in links %}
+ neighbor {{ l.peer_ip }} peer-group LEAVES
+ neighbor {{ l.peer_ip }} description {{ l.peer }}
+{% endfor %}
+ !
+ address-family ipv4 unicast
+  network {{ node.loopback }}/32
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  neighbor LEAVES activate
+ exit-address-family
+exit
+!
+end
+
+========== FILE: templates/spine_interfaces.j2 ==========
+{# Data-plane part of /etc/network/interfaces of a spine (the management part is kept) #}
+auto lo
+iface lo inet loopback
+    address {{ node.loopback }}/32
+
+{% for l in links %}
+auto {{ l.port }}
+iface {{ l.port }}
+    address {{ l.address }}
+    # to {{ l.peer }} {{ l.peer_port }}
+
+{% endfor %}
+
+========== CONFIGS ==========
+
+========== FILE: configs/leaf1/frr.conf ==========
+frr defaults datacenter
+hostname leaf1
+log syslog informational
+service integrated-vtysh-config
+!
+router bgp 65101
+ bgp router-id 10.0.0.11
+ neighbor SPINES peer-group
+ neighbor SPINES remote-as external
+ neighbor 10.1.1.0 peer-group SPINES
+ neighbor 10.1.1.0 description spine1
+ neighbor 10.2.1.0 peer-group SPINES
+ neighbor 10.2.1.0 description spine2
+ !
+ address-family ipv4 unicast
+  network 10.0.0.11/32
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  neighbor SPINES activate
+  advertise-all-vni
+  vni 10010
+   route-target both 65000:10010
+  exit-vni
+  vni 10030
+   route-target both 65000:10030
+  exit-vni
+ exit-address-family
+exit
+!
+vrf BLUE
+ vni 5002
+exit-vrf
+!
+vrf RED
+ vni 5001
+exit-vrf
+!
+router bgp 65101 vrf BLUE
+ bgp router-id 10.0.0.11
+ !
+ address-family ipv4 unicast
+  redistribute connected
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  advertise ipv4 unicast
+  route-target both 65000:5002
+ exit-address-family
+exit
+!
+router bgp 65101 vrf RED
+ bgp router-id 10.0.0.11
+ !
+ address-family ipv4 unicast
+  redistribute connected
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  advertise ipv4 unicast
+  route-target both 65000:5001
+ exit-address-family
+exit
+!
+end
+
+========== FILE: configs/leaf1/interfaces ==========
+
+
+auto lo
+iface lo inet loopback
+    address 10.0.0.11/32
+
+auto BLUE
+iface BLUE
+    vrf-table auto
+
+auto RED
+iface RED
+    vrf-table auto
+
+auto swp1
+iface swp1
+    address 10.1.1.1/31
+    # to spine1 swp1
+
+auto swp2
+iface swp2
+    address 10.2.1.1/31
+    # to spine2 swp1
+
+
+auto swp3
+iface swp3
+    bridge-access 10
+
+auto swp4
+iface swp4
+    bridge-access 30
+
+
+auto vni10010
+iface vni10010
+    vxlan-id 10010
+    vxlan-local-tunnelip 10.0.0.11
+    bridge-access 10
+    bridge-learning off
+    bridge-arp-nd-suppress on
+
+auto vni10030
+iface vni10030
+    vxlan-id 10030
+    vxlan-local-tunnelip 10.0.0.11
+    bridge-access 30
+    bridge-learning off
+    bridge-arp-nd-suppress on
+
+
+auto vni5002
+iface vni5002
+    vxlan-id 5002
+    vxlan-local-tunnelip 10.0.0.11
+    bridge-access 4002
+    bridge-learning off
+
+auto vni5001
+iface vni5001
+    vxlan-id 5001
+    vxlan-local-tunnelip 10.0.0.11
+    bridge-access 4001
+    bridge-learning off
+
+
+auto bridge
+iface bridge
+    bridge-vlan-aware yes
+    bridge-ports swp3 swp4 vni10010 vni10030 vni5002 vni5001
+
+    bridge-vids 10 30 4002 4001
+
+    bridge-stp off
+
+
+auto vlan30
+iface vlan30
+    vlan-id 30
+    vlan-raw-device bridge
+    address 192.168.10.1/24
+    hwaddress 00:00:5e:00:01:01
+    arp-accept on
+    vrf BLUE
+
+auto vlan10
+iface vlan10
+    vlan-id 10
+    vlan-raw-device bridge
+    address 192.168.10.1/24
+    hwaddress 00:00:5e:00:01:01
+    arp-accept on
+    vrf RED
+
+auto vlan4002
+iface vlan4002
+    vlan-id 4002
+    vlan-raw-device bridge
+    vrf BLUE
+
+auto vlan4001
+iface vlan4001
+    vlan-id 4001
+    vlan-raw-device bridge
+    vrf RED
+
+
+========== FILE: configs/leaf2/frr.conf ==========
+frr defaults datacenter
+hostname leaf2
+log syslog informational
+service integrated-vtysh-config
+!
+router bgp 65102
+ bgp router-id 10.0.0.12
+ neighbor SPINES peer-group
+ neighbor SPINES remote-as external
+ neighbor 10.1.2.0 peer-group SPINES
+ neighbor 10.1.2.0 description spine1
+ neighbor 10.2.2.0 peer-group SPINES
+ neighbor 10.2.2.0 description spine2
+ !
+ address-family ipv4 unicast
+  network 10.0.0.12/32
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  neighbor SPINES activate
+  advertise-all-vni
+  vni 10020
+   route-target both 65000:10020
+  exit-vni
+ exit-address-family
+exit
+!
+vrf RED
+ vni 5001
+exit-vrf
+!
+router bgp 65102 vrf RED
+ bgp router-id 10.0.0.12
+ !
+ address-family ipv4 unicast
+  redistribute connected
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  advertise ipv4 unicast
+  route-target both 65000:5001
+ exit-address-family
+exit
+!
+end
+
+========== FILE: configs/leaf2/interfaces ==========
+
+
+auto lo
+iface lo inet loopback
+    address 10.0.0.12/32
+
+auto RED
+iface RED
+    vrf-table auto
+
+auto swp1
+iface swp1
+    address 10.1.2.1/31
+    # to spine1 swp2
+
+auto swp2
+iface swp2
+    address 10.2.2.1/31
+    # to spine2 swp2
+
+
+auto swp3
+iface swp3
+    bridge-access 20
+
+
+auto vni10020
+iface vni10020
+    vxlan-id 10020
+    vxlan-local-tunnelip 10.0.0.12
+    bridge-access 20
+    bridge-learning off
+    bridge-arp-nd-suppress on
+
+
+auto vni5001
+iface vni5001
+    vxlan-id 5001
+    vxlan-local-tunnelip 10.0.0.12
+    bridge-access 4001
+    bridge-learning off
+
+
+auto bridge
+iface bridge
+    bridge-vlan-aware yes
+    bridge-ports swp3 vni10020 vni5001
+
+    bridge-vids 20 4001
+
+    bridge-stp off
+
+
+auto vlan20
+iface vlan20
+    vlan-id 20
+    vlan-raw-device bridge
+    address 192.168.20.1/24
+    hwaddress 00:00:5e:00:01:01
+    arp-accept on
+    vrf RED
+
+auto vlan4001
+iface vlan4001
+    vlan-id 4001
+    vlan-raw-device bridge
+    vrf RED
+
+
+========== FILE: configs/leaf3/frr.conf ==========
+frr defaults datacenter
+hostname leaf3
+log syslog informational
+service integrated-vtysh-config
+!
+router bgp 65103
+ bgp router-id 10.0.0.13
+ neighbor SPINES peer-group
+ neighbor SPINES remote-as external
+ neighbor 10.1.3.0 peer-group SPINES
+ neighbor 10.1.3.0 description spine1
+ neighbor 10.2.3.0 peer-group SPINES
+ neighbor 10.2.3.0 description spine2
+ !
+ address-family ipv4 unicast
+  network 10.0.0.13/32
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  neighbor SPINES activate
+  advertise-all-vni
+  vni 10010
+   route-target both 65000:10010
+  exit-vni
+ exit-address-family
+exit
+!
+vrf RED
+ vni 5001
+exit-vrf
+!
+router bgp 65103 vrf RED
+ bgp router-id 10.0.0.13
+ !
+ address-family ipv4 unicast
+  redistribute connected
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  advertise ipv4 unicast
+  route-target both 65000:5001
+ exit-address-family
+exit
+!
+end
+
+========== FILE: configs/leaf3/interfaces ==========
+
+
+auto lo
+iface lo inet loopback
+    address 10.0.0.13/32
+
+auto RED
+iface RED
+    vrf-table auto
+
+auto swp1
+iface swp1
+    address 10.1.3.1/31
+    # to spine1 swp3
+
+auto swp2
+iface swp2
+    address 10.2.3.1/31
+    # to spine2 swp3
+
+
+auto swp3
+iface swp3
+    bridge-access 10
+
+
+auto vni10010
+iface vni10010
+    vxlan-id 10010
+    vxlan-local-tunnelip 10.0.0.13
+    bridge-access 10
+    bridge-learning off
+    bridge-arp-nd-suppress on
+
+
+auto vni5001
+iface vni5001
+    vxlan-id 5001
+    vxlan-local-tunnelip 10.0.0.13
+    bridge-access 4001
+    bridge-learning off
+
+
+auto bridge
+iface bridge
+    bridge-vlan-aware yes
+    bridge-ports swp3 vni10010 vni5001
+
+    bridge-vids 10 4001
+
+    bridge-stp off
+
+
+auto vlan10
+iface vlan10
+    vlan-id 10
+    vlan-raw-device bridge
+    address 192.168.10.1/24
+    hwaddress 00:00:5e:00:01:01
+    arp-accept on
+    vrf RED
+
+auto vlan4001
+iface vlan4001
+    vlan-id 4001
+    vlan-raw-device bridge
+    vrf RED
+
+
+========== FILE: configs/leaf4/frr.conf ==========
+frr defaults datacenter
+hostname leaf4
+log syslog informational
+service integrated-vtysh-config
+!
+router bgp 65104
+ bgp router-id 10.0.0.14
+ neighbor SPINES peer-group
+ neighbor SPINES remote-as external
+ neighbor 10.1.4.0 peer-group SPINES
+ neighbor 10.1.4.0 description spine1
+ neighbor 10.2.4.0 peer-group SPINES
+ neighbor 10.2.4.0 description spine2
+ !
+ address-family ipv4 unicast
+  network 10.0.0.14/32
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  neighbor SPINES activate
+  advertise-all-vni
+  vni 10020
+   route-target both 65000:10020
+  exit-vni
+  vni 10030
+   route-target both 65000:10030
+  exit-vni
+ exit-address-family
+exit
+!
+vrf BLUE
+ vni 5002
+exit-vrf
+!
+vrf RED
+ vni 5001
+exit-vrf
+!
+router bgp 65104 vrf BLUE
+ bgp router-id 10.0.0.14
+ !
+ address-family ipv4 unicast
+  redistribute connected
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  advertise ipv4 unicast
+  route-target both 65000:5002
+ exit-address-family
+exit
+!
+router bgp 65104 vrf RED
+ bgp router-id 10.0.0.14
+ !
+ address-family ipv4 unicast
+  redistribute connected
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  advertise ipv4 unicast
+  route-target both 65000:5001
+ exit-address-family
+exit
+!
+end
+
+========== FILE: configs/leaf4/interfaces ==========
+
+
+auto lo
+iface lo inet loopback
+    address 10.0.0.14/32
+
+auto BLUE
+iface BLUE
+    vrf-table auto
+
+auto RED
+iface RED
+    vrf-table auto
+
+auto swp1
+iface swp1
+    address 10.1.4.1/31
+    # to spine1 swp4
+
+auto swp2
+iface swp2
+    address 10.2.4.1/31
+    # to spine2 swp4
+
+
+auto swp3
+iface swp3
+    bridge-access 20
+
+auto swp4
+iface swp4
+    bridge-access 30
+
+
+auto vni10020
+iface vni10020
+    vxlan-id 10020
+    vxlan-local-tunnelip 10.0.0.14
+    bridge-access 20
+    bridge-learning off
+    bridge-arp-nd-suppress on
+
+auto vni10030
+iface vni10030
+    vxlan-id 10030
+    vxlan-local-tunnelip 10.0.0.14
+    bridge-access 30
+    bridge-learning off
+    bridge-arp-nd-suppress on
+
+
+auto vni5002
+iface vni5002
+    vxlan-id 5002
+    vxlan-local-tunnelip 10.0.0.14
+    bridge-access 4002
+    bridge-learning off
+
+auto vni5001
+iface vni5001
+    vxlan-id 5001
+    vxlan-local-tunnelip 10.0.0.14
+    bridge-access 4001
+    bridge-learning off
+
+
+auto bridge
+iface bridge
+    bridge-vlan-aware yes
+    bridge-ports swp3 swp4 vni10020 vni10030 vni5002 vni5001
+
+    bridge-vids 20 30 4002 4001
+
+    bridge-stp off
+
+
+auto vlan30
+iface vlan30
+    vlan-id 30
+    vlan-raw-device bridge
+    address 192.168.10.1/24
+    hwaddress 00:00:5e:00:01:01
+    arp-accept on
+    vrf BLUE
+
+auto vlan20
+iface vlan20
+    vlan-id 20
+    vlan-raw-device bridge
+    address 192.168.20.1/24
+    hwaddress 00:00:5e:00:01:01
+    arp-accept on
+    vrf RED
+
+auto vlan4002
+iface vlan4002
+    vlan-id 4002
+    vlan-raw-device bridge
+    vrf BLUE
+
+auto vlan4001
+iface vlan4001
+    vlan-id 4001
+    vlan-raw-device bridge
+    vrf RED
+
+
+========== FILE: configs/spine1/frr.conf ==========
+frr defaults datacenter
+hostname spine1
+log syslog informational
+service integrated-vtysh-config
+!
+router bgp 65000
+ bgp router-id 10.0.0.1
+ neighbor LEAVES peer-group
+ neighbor LEAVES remote-as external
+ neighbor 10.1.1.1 peer-group LEAVES
+ neighbor 10.1.1.1 description leaf1
+ neighbor 10.1.2.1 peer-group LEAVES
+ neighbor 10.1.2.1 description leaf2
+ neighbor 10.1.3.1 peer-group LEAVES
+ neighbor 10.1.3.1 description leaf3
+ neighbor 10.1.4.1 peer-group LEAVES
+ neighbor 10.1.4.1 description leaf4
+ !
+ address-family ipv4 unicast
+  network 10.0.0.1/32
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  neighbor LEAVES activate
+ exit-address-family
+exit
+!
+end
+
+========== FILE: configs/spine1/interfaces ==========
+auto lo
+iface lo inet loopback
+    address 10.0.0.1/32
+
+auto swp1
+iface swp1
+    address 10.1.1.0/31
+    # to leaf1 swp1
+
+auto swp2
+iface swp2
+    address 10.1.2.0/31
+    # to leaf2 swp1
+
+auto swp3
+iface swp3
+    address 10.1.3.0/31
+    # to leaf3 swp1
+
+auto swp4
+iface swp4
+    address 10.1.4.0/31
+    # to leaf4 swp1
+
+
+========== FILE: configs/spine2/frr.conf ==========
+frr defaults datacenter
+hostname spine2
+log syslog informational
+service integrated-vtysh-config
+!
+router bgp 65000
+ bgp router-id 10.0.0.2
+ neighbor LEAVES peer-group
+ neighbor LEAVES remote-as external
+ neighbor 10.2.1.1 peer-group LEAVES
+ neighbor 10.2.1.1 description leaf1
+ neighbor 10.2.2.1 peer-group LEAVES
+ neighbor 10.2.2.1 description leaf2
+ neighbor 10.2.3.1 peer-group LEAVES
+ neighbor 10.2.3.1 description leaf3
+ neighbor 10.2.4.1 peer-group LEAVES
+ neighbor 10.2.4.1 description leaf4
+ !
+ address-family ipv4 unicast
+  network 10.0.0.2/32
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  neighbor LEAVES activate
+ exit-address-family
+exit
+!
+end
+
+========== FILE: configs/spine2/interfaces ==========
+auto lo
+iface lo inet loopback
+    address 10.0.0.2/32
+
+auto swp1
+iface swp1
+    address 10.2.1.0/31
+    # to leaf1 swp2
+
+auto swp2
+iface swp2
+    address 10.2.2.0/31
+    # to leaf2 swp2
+
+auto swp3
+iface swp3
+    address 10.2.3.0/31
+    # to leaf3 swp2
+
+auto swp4
+iface swp4
+    address 10.2.4.0/31
+    # to leaf4 swp2
